@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Mail, User, Loader2, ExternalLink } from 'lucide-react';
 import { apiClient } from '../api';
 
@@ -10,6 +10,7 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
   const [step, setStep] = useState<'user-info' | 'connecting' | 'auth'>('user-info');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [authChecking, setAuthChecking] = useState(false);
   const [userInfo, setUserInfo] = useState({
     name: '',
   });
@@ -18,6 +19,28 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
     redirectUrl?: string;
     connectionId?: string;
   } | null>(null);
+
+  const CONNECTION_STORAGE_KEY = 'poke_connection_data';
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const storedConnection = window.localStorage.getItem(CONNECTION_STORAGE_KEY);
+    if (!storedConnection) return;
+
+    try {
+      const parsed = JSON.parse(storedConnection);
+      if (parsed?.userId && parsed?.connectionId) {
+        setConnectionData(parsed);
+        setStep('auth');
+      } else {
+        window.localStorage.removeItem(CONNECTION_STORAGE_KEY);
+      }
+    } catch (storageError) {
+      window.localStorage.removeItem(CONNECTION_STORAGE_KEY);
+      console.error('Failed to parse stored connection data', storageError);
+    }
+  }, []);
 
   const handleUserInfoSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -34,11 +57,16 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
       // Initiate Gmail connection
       const connectionResult = await apiClient.initiateConnection(userId);
       
-      setConnectionData({
+      const connectionDetails = {
         userId,
         redirectUrl: connectionResult.redirect_url,
         connectionId: connectionResult.connection_id,
-      });
+      };
+
+      setConnectionData(connectionDetails);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(CONNECTION_STORAGE_KEY, JSON.stringify(connectionDetails));
+      }
 
       if (connectionResult.redirect_url) {
         setStep('auth');
@@ -56,6 +84,10 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
   const handleAuthComplete = () => {
     if (connectionData?.userId) {
       onConnectionEstablished(connectionData.userId);
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(CONNECTION_STORAGE_KEY);
+      }
+      setConnectionData(null);
     }
   };
 
@@ -63,12 +95,19 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
     if (!connectionData?.connectionId) return;
 
     try {
+      setAuthChecking(true);
       const status = await apiClient.checkConnectionStatus(connectionData.connectionId);
-      if (status.status === 'ACTIVE' || status.status === 'connected') {
+      const normalizedStatus = (status.status ?? '').toString().toUpperCase();
+
+      if (normalizedStatus === 'ACTIVE' || normalizedStatus === 'CONNECTED') {
         handleAuthComplete();
+      } else {
+        setError(`Connection status: ${normalizedStatus || 'PENDING'}. If you just authorized, wait a moment and try again.`);
       }
     } catch (err) {
       setError('Failed to check connection status');
+    } finally {
+      setAuthChecking(false);
     }
   };
 
@@ -157,9 +196,10 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
 
             <button
               onClick={checkConnectionStatus}
+              disabled={authChecking}
               className="w-full bg-gray-100 text-gray-700 py-3 px-4 rounded-xl font-medium hover:bg-gray-200 focus:outline-none focus:ring-2 focus:ring-gray-500"
             >
-              I've completed authorization
+              {authChecking ? 'Checking authorization…' : "I've completed authorization"}
             </button>
           </div>
 

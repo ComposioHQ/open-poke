@@ -92,15 +92,6 @@ function App() {
     localStorage.removeItem('poke_is_loading');
   };
 
-  const handleDisconnect = () => {
-    localStorage.removeItem('poke_user_id');
-    clearStoredState();
-    setUserId(null);
-    setMessages([]);
-    setIsTyping(false);
-    setIsLoading(false);
-  };
-
   const handleConnectionEstablished = (newUserId: string) => {
     // Clear previous state when establishing new connection
     clearStoredState();
