@@ -1,16 +1,20 @@
-import { useState, useEffect } from 'react';
-import { Mail, User, Loader2, ExternalLink } from 'lucide-react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { Mail, User, Loader2, ExternalLink, AlertTriangle } from 'lucide-react';
 import { apiClient } from '../api';
 
 interface ConnectionSetupProps {
   onConnectionEstablished: (userId: string) => void;
+  notice?: string | null;
 }
 
-export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProps) {
+const POLL_INTERVAL_MS = 4000;
+
+export function ConnectionSetup({ onConnectionEstablished, notice }: ConnectionSetupProps) {
   const [step, setStep] = useState<'user-info' | 'connecting' | 'auth'>('user-info');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [authChecking, setAuthChecking] = useState(false);
+  const [pendingStatus, setPendingStatus] = useState<string | null>(null);
   const [userInfo, setUserInfo] = useState({
     name: '',
   });
@@ -20,7 +24,43 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
     connectionId?: string;
   } | null>(null);
 
+  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const popupRef = useRef<Window | null>(null);
   const CONNECTION_STORAGE_KEY = 'poke_connection_data';
+
+  const stopPolling = useCallback(() => {
+    if (pollingRef.current) {
+      clearInterval(pollingRef.current);
+      pollingRef.current = null;
+    }
+  }, []);
+
+  const completeConnection = useCallback(
+    (userId: string) => {
+      stopPolling();
+      setPendingStatus(null);
+      setError(null);
+      if (popupRef.current && !popupRef.current.closed) {
+        try {
+          popupRef.current.close();
+        } catch (err) {
+          console.warn('Failed to close Composio popup:', err);
+        }
+      }
+      popupRef.current = null;
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(CONNECTION_STORAGE_KEY);
+        try {
+          window.focus();
+        } catch (err) {
+          /* noop */
+        }
+      }
+      setConnectionData(null);
+      onConnectionEstablished(userId);
+    },
+    [onConnectionEstablished, stopPolling],
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -48,15 +88,14 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
 
     setLoading(true);
     setError(null);
+    setPendingStatus(null);
 
     try {
-      // Create user
       const userId = `user_${Date.now()}`;
       await apiClient.createUser(userId, userInfo.name);
-      
-      // Initiate Gmail connection
+
       const connectionResult = await apiClient.initiateConnection(userId);
-      
+
       const connectionDetails = {
         userId,
         redirectUrl: connectionResult.redirect_url,
@@ -71,28 +110,18 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
       if (connectionResult.redirect_url) {
         setStep('auth');
       } else {
-        // Connection successful without redirect
-        onConnectionEstablished(userId);
+        completeConnection(userId);
       }
     } catch (err) {
+      console.error('Failed to set up connection:', err);
       setError(err instanceof Error ? err.message : 'Failed to set up connection');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleAuthComplete = () => {
-    if (connectionData?.userId) {
-      onConnectionEstablished(connectionData.userId);
-      if (typeof window !== 'undefined') {
-        window.localStorage.removeItem(CONNECTION_STORAGE_KEY);
-      }
-      setConnectionData(null);
-    }
-  };
-
   const checkConnectionStatus = async () => {
-    if (!connectionData?.connectionId) return;
+    if (!connectionData?.connectionId || !connectionData?.userId) return;
 
     try {
       setAuthChecking(true);
@@ -100,16 +129,81 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
       const normalizedStatus = (status.status ?? '').toString().toUpperCase();
 
       if (normalizedStatus === 'ACTIVE' || normalizedStatus === 'CONNECTED') {
-        handleAuthComplete();
+        completeConnection(connectionData.userId);
       } else {
-        setError(`Connection status: ${normalizedStatus || 'PENDING'}. If you just authorized, wait a moment and try again.`);
+        const readable = normalizedStatus || 'PENDING';
+        setPendingStatus(`Waiting for Composio confirmation… Current status: ${readable}`);
+        setError(null);
       }
     } catch (err) {
+      console.error('Failed to check connection status:', err);
       setError('Failed to check connection status');
+      setPendingStatus(null);
     } finally {
       setAuthChecking(false);
     }
   };
+
+  
+  useEffect(() => {
+    return () => {
+      stopPolling();
+      if (popupRef.current && !popupRef.current.closed) {
+        try {
+          popupRef.current.close();
+        } catch (err) {
+          console.warn('Failed to close Composio popup during cleanup:', err);
+        }
+      }
+      popupRef.current = null;
+    };
+  }, [stopPolling]);
+useEffect(() => {
+    if (step !== 'auth' || !connectionData?.connectionId || !connectionData?.userId) {
+      setPendingStatus(null);
+      stopPolling();
+      return;
+    }
+
+    let cancelled = false;
+
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        setAuthChecking(true);
+        setPendingStatus(prev => prev ?? 'Waiting for Composio confirmation…');
+        const status = await apiClient.checkConnectionStatus(connectionData.connectionId!);
+        if (cancelled) return;
+
+        const normalizedStatus = (status.status ?? '').toString().toUpperCase();
+
+        if (normalizedStatus === 'ACTIVE' || normalizedStatus === 'CONNECTED') {
+          completeConnection(connectionData.userId);
+        } else {
+          const readable = normalizedStatus || 'PENDING';
+          setPendingStatus(`Waiting for Composio confirmation… Current status: ${readable}`);
+          setError(null);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Automatic connection status check failed:', err);
+        setError('Failed to check connection status');
+        setPendingStatus(null);
+      } finally {
+        if (!cancelled) {
+          setAuthChecking(false);
+        }
+      }
+    };
+
+    poll();
+    pollingRef.current = setInterval(poll, POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [step, connectionData?.connectionId, connectionData?.userId, completeConnection, stopPolling]);
 
   if (step === 'user-info') {
     return (
@@ -120,7 +214,15 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
               <Mail className="w-8 h-8 text-blue-600" />
             </div>
             <h1 className="text-2xl font-bold text-gray-900 mb-2">Welcome to Open Poke</h1>
+            <p className="text-sm text-gray-500">Voyager Companion onboarding</p>
           </div>
+
+          {notice && (
+            <div className="mb-5 flex items-start gap-2 rounded-xl border border-yellow-200 bg-yellow-50 p-3 text-sm text-yellow-800">
+              <AlertTriangle className="h-4 w-4 mt-0.5 flex-shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
 
           <form onSubmit={handleUserInfoSubmit} className="space-y-4">
             <div>
@@ -133,14 +235,13 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
                   type="text"
                   id="name"
                   value={userInfo.name}
-                  onChange={(e) => setUserInfo({ ...userInfo, name: e.target.value })}
+                  onChange={e => setUserInfo({ ...userInfo, name: e.target.value })}
                   className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                   placeholder="Enter your full name"
                   required
                 />
               </div>
             </div>
-
 
             {error && (
               <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
@@ -175,23 +276,37 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
           <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
             <ExternalLink className="w-8 h-8 text-green-600" />
           </div>
-          
+
           <h2 className="text-2xl font-bold text-gray-900 mb-4">Authorize Gmail Access</h2>
-          <p className="text-gray-600 mb-6">
-            Click the button below to authorize Poke AI to access your Gmail account.
-          </p>
+          <p className="text-gray-600 mb-6">Authorize Poke AI in the new tab, then we’ll drop you into chat once Composio confirms.</p>
 
           <div className="space-y-4">
             {connectionData?.redirectUrl && (
-              <a
-                href={connectionData.redirectUrl}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                onClick={() => {
+                  if (!connectionData.redirectUrl) return;
+                  try {
+                    const popup = window.open(
+                      connectionData.redirectUrl,
+                      'composio-auth',
+                      'width=520,height=720,menubar=0,toolbar=0'
+                    );
+                    if (popup) {
+                      popupRef.current = popup;
+                      popup.focus();
+                    } else {
+                      window.location.href = connectionData.redirectUrl;
+                    }
+                  } catch (err) {
+                    console.error('Failed to open Composio auth window:', err);
+                    window.location.href = connectionData.redirectUrl;
+                  }
+                }}
                 className="w-full bg-blue-600 text-white py-3 px-4 rounded-xl font-medium hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 flex items-center justify-center gap-2"
               >
                 <ExternalLink className="w-5 h-5" />
                 Authorize Gmail Access
-              </a>
+              </button>
             )}
 
             <button
@@ -199,9 +314,16 @@ export function ConnectionSetup({ onConnectionEstablished }: ConnectionSetupProp
               disabled={authChecking}
               className="w-full bg-gray-100 text-gray-700 py-3 px-4 rounded-xl font-medium hover:bg-gray-200 focus:outline-none focus:ring-2 focus:ring-gray-500"
             >
-              {authChecking ? 'Checking authorization…' : "I've completed authorization"}
+              {authChecking ? 'Checking authorization…' : 'Refresh status now'}
             </button>
           </div>
+
+          {pendingStatus && (
+            <div className="mt-4 flex items-center justify-center gap-2 text-sm text-gray-500">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>{pendingStatus}</span>
+            </div>
+          )}
 
           {error && (
             <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
